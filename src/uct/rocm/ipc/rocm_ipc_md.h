@@ -31,7 +31,7 @@ typedef struct uct_rocm_ipc_key {
         hsa_amd_ipc_memory_t ipc; /* pool-allocated memory IPC handle */
         struct {
             int      fd;     /* VMM memory: shareable dmabuf fd (sender) */
-            uint64_t reg_id; /* unique per registration; survives fd reuse */
+            uint64_t reg_id; /* stable per live allocation; survives fd reuse */
         } vmm;
     };
     /* Owner sets this signal to 0 when the allocation is released.

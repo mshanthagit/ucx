@@ -17,6 +17,7 @@
 #include <ucs/sys/sys.h>
 #include <ucs/sys/ptr_arith.h>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 
@@ -101,16 +102,17 @@ static ucs_status_t uct_rocm_ipc_pack_key(void *address, size_t length,
         void *vmm_base;
         size_t vmm_size;
         uint64_t vmm_reg_id;
+        struct stat st;
 
-        /* hsa_amd_pointer_info() reports agentBaseAddress as the queried pointer
-         * for VMEM, not the hsa_amd_vmem_map() base that
+        /* hsa_amd_pointer_info() may report agentBaseAddress as the queried
+         * pointer for VMEM, not the hsa_amd_vmem_map() base that
          * hsa_amd_vmem_retain_alloc_handle() requires. Resolve the true base
-         * (and a stable per-live-mapping reg_id) from the vmm registry; a miss
-         * means the mapping base is unknown, so fall back to staging. */
+         * (and a stable per-live-mapping reg_id) from the vmm registry or ROCr;
+         * a miss means the mapping base is unknown, so fall back to staging. */
         if (uct_rocm_base_vmm_lookup_base(address, &vmm_base, &vmm_size,
                                           &vmm_reg_id) != UCS_OK) {
-            ucs_debug("VMM buffer %p not in registry; falling back from "
-                      "rocm_ipc", address);
+            ucs_debug("VMM buffer %p has no known mapping base; falling back "
+                      "from rocm_ipc", address);
             return UCS_ERR_INVALID_ADDR;
         }
 
@@ -135,6 +137,18 @@ static ucs_status_t uct_rocm_ipc_pack_key(void *address, size_t length,
         status = uct_rocm_base_vmm_export_fd(vmm_base, &key->vmm.fd);
         if (status != UCS_OK) {
             return UCS_ERR_INVALID_ADDR;
+        }
+
+        /* Without a registry id, use the dmabuf inode; the driver keeps one
+         * dmabuf per live allocation. */
+        if (vmm_reg_id == 0) {
+            if (fstat(key->vmm.fd, &st) != 0) {
+                ucs_debug("fstat(dmabuf fd %d) failed: %m", key->vmm.fd);
+                close(key->vmm.fd);
+                return UCS_ERR_INVALID_ADDR;
+            }
+
+            vmm_reg_id = st.st_ino;
         }
 
         key->vmm.reg_id = vmm_reg_id;

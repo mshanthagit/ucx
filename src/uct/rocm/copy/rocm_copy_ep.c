@@ -28,15 +28,12 @@
 #define uct_rocm_memcpy_d2h(_d,_s,_l)  ucs_memcpy_nontemporal((_d),(_s),(_l))
 
 /* Trust the rkey is_vmm flag when present; otherwise (rndv memtype-ep staging
- * passes UCT_INVALID_RKEY) consult the VMM registry for the user buffer. */
+ * passes UCT_INVALID_RKEY) check the user buffer itself. */
 static UCS_F_ALWAYS_INLINE int
 uct_rocm_copy_is_vmm(uct_rkey_t rkey, uint64_t remote_addr, size_t length)
 {
     if (rkey != UCT_INVALID_RKEY) {
         return ((const uct_rocm_copy_key_t*)rkey)->is_vmm;
-    }
-    if (!uct_rocm_base_vmm_registry_is_active()) {
-        return 1;
     }
     return uct_rocm_base_vmm_range_overlaps((void*)remote_addr, length);
 }

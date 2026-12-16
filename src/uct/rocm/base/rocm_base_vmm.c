@@ -23,18 +23,22 @@
 /*
  * VMM mapping registry.
  *
- * hsa_amd_pointer_info() reports agentBaseAddress as the queried pointer (not
- * the hsa_amd_vmem_map() base) for VMEM memory, and no HSA API resolves an
- * interior VMM pointer to its mapping base. The base is observable only at
- * vmem_map() time, so this registry records every rocm mapping reported by the
- * ucm mem-type hooks (and the existing-allocation replay) and lets the IPC and
- * mem_query paths recover the exact base for a VMM pointer. It is independent
- * of the memtype cache, so it works with UCX_MEMTYPE_CACHE=n.
+ * Older ROCr reports agentBaseAddress in hsa_amd_pointer_info() as the queried
+ * pointer (not the hsa_amd_vmem_map() base) for VMEM memory, and no other HSA
+ * API resolves an interior VMM pointer to its mapping base. The base is
+ * observable only at vmem_map() time, so this registry records every rocm
+ * mapping reported by the ucm mem-type hooks (and the existing-allocation
+ * replay) and lets the IPC and mem_query paths recover the exact base for a VMM
+ * pointer. It is independent of the memtype cache, so it works with
+ * UCX_MEMTYPE_CACHE=n.
  *
  * Unlike the memtype cache it never merges adjacent regions: each vmem_map() is
  * a distinct allocation whose base is the exact key required by
  * hsa_amd_vmem_retain_alloc_handle(), and merging would return a neighbouring
  * mapping's base; adjacency also lets the IPC path flag pool chunks (is_pooled).
+ *
+ * Without the registry, the functions below query ROCr directly and use its
+ * mapping base only if an init-time probe shows that ROCr reports it.
  */
 typedef struct uct_rocm_base_vmm_region {
     ucs_pgt_region_t super;  /**< page-aligned [start, end) for the page table */
@@ -55,6 +59,9 @@ static struct {
     ucs_pgtable_t  pgtable;
     int            initialized;
 } uct_rocm_base_vmm_registry;
+
+/* Non-zero if ROCr reports the vmem_map() base/size of interior pointers. */
+static int uct_rocm_base_vmm_rocr_base = 0;
 
 static ucs_pgt_dir_t *
 uct_rocm_base_vmm_pgt_dir_alloc(const ucs_pgtable_t *pgtable)
@@ -142,7 +149,8 @@ static void uct_rocm_base_vmm_registry_insert(void *address, size_t size)
     }
 }
 
-/* Grant RW access to VMM mapping [va, va+size) for all local GPU agents. */
+/* Grant RW access to VMM mapping [va, va+size) for the local GPU agents that
+ * lack it. */
 static hsa_status_t uct_rocm_base_vmm_set_gpu_access(void *va, size_t size);
 
 static void uct_rocm_base_vmm_event_cb(ucm_event_type_t event_type,
@@ -180,7 +188,67 @@ static void uct_rocm_base_vmm_event_cb(ucm_event_type_t event_type,
     }
 }
 
-void uct_rocm_base_vmm_registry_init(void)
+/* Non-zero if ROCr reports @a ptr inside a VMM mapping; fills @a info. */
+static int uct_rocm_base_vmm_ptr_info(const void *ptr,
+                                      hsa_amd_pointer_info_t *info)
+{
+    info->size = sizeof(*info);
+    return (hsa_amd_pointer_info(ptr, info, NULL, NULL, NULL) ==
+            HSA_STATUS_SUCCESS) &&
+           (info->type == HSA_EXT_POINTER_TYPE_HSA_VMEM);
+}
+
+static int uct_rocm_base_vmm_is_mapped(const void *ptr)
+{
+    hsa_amd_pointer_info_t info;
+
+    return uct_rocm_base_vmm_ptr_info(ptr, &info);
+}
+
+/* Map two granules and check what ROCr reports for the second one. */
+static int uct_rocm_base_vmm_probe_base(void)
+{
+    hsa_amd_memory_pool_t pool = {0};
+    int found                  = 0;
+    hsa_amd_vmem_alloc_handle_t handle;
+    hsa_amd_pointer_info_t info;
+    size_t granule, size;
+    void *va;
+
+    if ((uct_rocm_base_get_last_device_pool(&pool) != UCS_OK) ||
+        (pool.handle == 0) ||
+        (hsa_amd_memory_pool_get_info(
+                 pool, HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_GRANULE,
+                 &granule) != HSA_STATUS_SUCCESS)) {
+        return 0;
+    }
+
+    size = 2 * granule;
+    if (hsa_amd_vmem_address_reserve(&va, size, 0, 0) != HSA_STATUS_SUCCESS) {
+        return 0;
+    }
+
+    if (hsa_amd_vmem_handle_create(pool, size, MEMORY_TYPE_NONE, 0, &handle) !=
+        HSA_STATUS_SUCCESS) {
+        goto out_free_va;
+    }
+
+    if (hsa_amd_vmem_map(va, size, 0, handle, 0) != HSA_STATUS_SUCCESS) {
+        goto out_release_handle;
+    }
+
+    found = uct_rocm_base_vmm_ptr_info(UCS_PTR_BYTE_OFFSET(va, granule),
+                                       &info) &&
+            (info.agentBaseAddress == va) && (info.sizeInBytes == size);
+    hsa_amd_vmem_unmap(va, size);
+out_release_handle:
+    hsa_amd_vmem_handle_release(handle);
+out_free_va:
+    hsa_amd_vmem_address_free(va, size);
+    return found;
+}
+
+static void uct_rocm_base_vmm_registry_init(void)
 {
     ucs_status_t status;
 
@@ -216,9 +284,18 @@ void uct_rocm_base_vmm_registry_init(void)
     uct_rocm_base_vmm_registry.initialized = 1;
 }
 
-/* Symmetric teardown for uct_rocm_base_vmm_registry_init: unhook the event
- * handler before the module unloads, then free all regions and the pgtable. */
-void uct_rocm_base_vmm_registry_cleanup(void)
+void uct_rocm_base_vmm_init(void)
+{
+    uct_rocm_base_vmm_rocr_base = uct_rocm_base_vmm_probe_base();
+    uct_rocm_base_vmm_registry_init();
+    ucs_debug("rocm vmm registry is %s, ROCr %s vmm mapping bases",
+              uct_rocm_base_vmm_registry.initialized ? "active" : "inactive",
+              uct_rocm_base_vmm_rocr_base ? "reports" : "does not report");
+}
+
+/* Symmetric teardown for uct_rocm_base_vmm_init: unhook the event handler
+ * before the module unloads, then free all regions and the pgtable. */
+void uct_rocm_base_vmm_cleanup(void)
 {
     uct_rocm_base_vmm_region_t *region, *tmp;
     UCS_LIST_HEAD(region_list);
@@ -241,6 +318,21 @@ void uct_rocm_base_vmm_registry_cleanup(void)
     uct_rocm_base_vmm_registry.initialized = 0;
 }
 
+static ucs_status_t
+uct_rocm_base_vmm_rocr_lookup(const void *ptr, void **base, size_t *size)
+{
+    hsa_amd_pointer_info_t info;
+
+    if (!uct_rocm_base_vmm_rocr_base ||
+        !uct_rocm_base_vmm_ptr_info(ptr, &info)) {
+        return UCS_ERR_NO_ELEM;
+    }
+
+    *base = info.agentBaseAddress;
+    *size = info.sizeInBytes;
+    return UCS_OK;
+}
+
 ucs_status_t uct_rocm_base_vmm_lookup_base(const void *ptr, void **base,
                                            size_t *size, uint64_t *reg_id)
 {
@@ -249,7 +341,11 @@ ucs_status_t uct_rocm_base_vmm_lookup_base(const void *ptr, void **base,
     ucs_status_t status = UCS_ERR_NO_ELEM;
 
     if (!uct_rocm_base_vmm_registry.initialized) {
-        return UCS_ERR_NO_ELEM;
+        status = uct_rocm_base_vmm_rocr_lookup(ptr, base, size);
+        if ((status == UCS_OK) && (reg_id != NULL)) {
+            *reg_id = 0;
+        }
+        return status;
     }
 
     ucs_spin_lock(&uct_rocm_base_vmm_registry.lock);
@@ -277,7 +373,8 @@ int uct_rocm_base_vmm_is_pooled(const void *base, size_t size)
     int pooled;
 
     if (!uct_rocm_base_vmm_registry.initialized) {
-        return 0;
+        return uct_rocm_base_vmm_is_mapped((void*)end) ||
+               ((start > 0) && uct_rocm_base_vmm_is_mapped((void*)(start - 1)));
     }
 
     ucs_spin_lock(&uct_rocm_base_vmm_registry.lock);
@@ -303,7 +400,15 @@ int uct_rocm_base_vmm_range_overlaps(const void *addr, size_t length)
                                              UCS_PGT_ADDR_ALIGN);
     int found            = 0;
 
-    if (!uct_rocm_base_vmm_registry.initialized || (start >= end)) {
+    if (!uct_rocm_base_vmm_registry.initialized) {
+        /* ROCr answers per address, so check both ends of the range. */
+        return (length > 0) &&
+               (uct_rocm_base_vmm_is_mapped(addr) ||
+                uct_rocm_base_vmm_is_mapped(
+                        UCS_PTR_BYTE_OFFSET(addr, length - 1)));
+    }
+
+    if (start >= end) {
         return 0;
     }
 
@@ -312,11 +417,6 @@ int uct_rocm_base_vmm_range_overlaps(const void *addr, size_t length)
                              uct_rocm_base_vmm_found_cb, &found);
     ucs_spin_unlock(&uct_rocm_base_vmm_registry.lock);
     return found;
-}
-
-int uct_rocm_base_vmm_registry_is_active(void)
-{
-    return uct_rocm_base_vmm_registry.initialized;
 }
 
 /* Grant RW access to all local GPU agents for the mapping holding @a ptr, once
@@ -330,7 +430,15 @@ ucs_status_t uct_rocm_base_vmm_ensure_access(const void *ptr)
     size_t size = 0;
 
     if (!uct_rocm_base_vmm_registry.initialized) {
-        return UCS_OK;
+        /* No grant-once state; agents that already have access are skipped. */
+        if ((uct_rocm_base_vmm_rocr_lookup(ptr, &base, &size) == UCS_OK) &&
+            (uct_rocm_base_vmm_set_gpu_access(base, size) !=
+             HSA_STATUS_SUCCESS)) {
+            ucs_debug("failed to grant GPU access to vmm mapping %p", base);
+            return UCS_ERR_IO_ERROR;
+        }
+
+        return UCS_OK; /* granted, or base unknown like an untracked mapping */
     }
 
     ucs_spin_lock(&uct_rocm_base_vmm_registry.lock);
@@ -366,7 +474,9 @@ ucs_status_t uct_rocm_base_vmm_ensure_access(const void *ptr)
 
 static hsa_status_t uct_rocm_base_vmm_set_gpu_access(void *va, size_t size)
 {
+    int num_descs = 0;
     hsa_amd_memory_access_desc_t *descs;
+    hsa_access_permission_t perms;
     hsa_agent_t *gpu_agents;
     int num_gpu, i;
 
@@ -375,13 +485,26 @@ static hsa_status_t uct_rocm_base_vmm_set_gpu_access(void *va, size_t size)
         return HSA_STATUS_SUCCESS;
     }
 
+    /* Agents left out keep their access, so their in-flight copies are not
+     * disturbed. */
     descs = ucs_alloca(num_gpu * sizeof(*descs));
     for (i = 0; i < num_gpu; i++) {
-        descs[i].permissions  = HSA_ACCESS_PERMISSION_RW;
-        descs[i].agent_handle = gpu_agents[i];
+        if ((hsa_amd_vmem_get_access(va, &perms, gpu_agents[i]) ==
+             HSA_STATUS_SUCCESS) &&
+            (perms == HSA_ACCESS_PERMISSION_RW)) {
+            continue;
+        }
+
+        descs[num_descs].permissions  = HSA_ACCESS_PERMISSION_RW;
+        descs[num_descs].agent_handle = gpu_agents[i];
+        ++num_descs;
     }
 
-    return hsa_amd_vmem_set_access(va, size, descs, num_gpu);
+    if (num_descs == 0) {
+        return HSA_STATUS_SUCCESS;
+    }
+
+    return hsa_amd_vmem_set_access(va, size, descs, num_descs);
 }
 
 ucs_status_t uct_rocm_base_vmm_export_fd(void *base, int *fd_p)
@@ -462,8 +585,8 @@ void uct_rocm_base_vmm_unmap(void *va, size_t length)
 /* VMM-less build: the registry and dmabuf export/import are unavailable. A
  * newer peer can still send a VMM rkey, so the import path below must own the
  * fd its caller dup'd, like the real implementation. */
-void uct_rocm_base_vmm_registry_init(void) { }
-void uct_rocm_base_vmm_registry_cleanup(void) { }
+void uct_rocm_base_vmm_init(void) { }
+void uct_rocm_base_vmm_cleanup(void) { }
 
 ucs_status_t uct_rocm_base_vmm_lookup_base(const void *ptr, void **base,
                                            size_t *size, uint64_t *reg_id)
@@ -479,11 +602,6 @@ int uct_rocm_base_vmm_is_pooled(const void *base, size_t size)
 int uct_rocm_base_vmm_range_overlaps(const void *addr, size_t length)
 {
     return 0;
-}
-
-int uct_rocm_base_vmm_registry_is_active(void)
-{
-    return 1;
 }
 
 ucs_status_t uct_rocm_base_vmm_ensure_access(const void *ptr)

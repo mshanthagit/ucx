@@ -163,7 +163,7 @@ hsa_status_t uct_rocm_base_init(void)
         goto end;
     }
 
-    uct_rocm_base_vmm_registry_init();
+    uct_rocm_base_vmm_init();
 
     rocm_ucx_initialized = 1;
 
@@ -505,12 +505,15 @@ ucs_status_t uct_rocm_base_mem_query(uct_md_h md, const void *addr,
             size_t vmm_size;
 
             is_vmm = 1;
-            /* agentBaseAddress is the queried pointer for VMEM, not the mapping
-             * base; use the true base/size from the vmm registry so the
-             * reported base_address and the memtype cache update below are not
-             * poisoned. */
+            /* agentBaseAddress may be the queried pointer for VMEM, with the
+             * whole mapping size; use the resolved base/size, or only the
+             * queried range, so the reported base_address and the memtype
+             * cache update below are not poisoned. */
             if (uct_rocm_base_vmm_lookup_base(addr, &vmm_base, &vmm_size,
-                                              NULL) == UCS_OK) {
+                                              NULL) != UCS_OK) {
+                base_addr = (void*)addr;
+                base_size = length;
+            } else {
                 base_addr = vmm_base;
                 base_size = vmm_size;
                 /* A single exported vmem handle can only describe a standalone
@@ -740,5 +743,5 @@ UCS_MODULE_INIT() {
 }
 
 UCS_STATIC_CLEANUP {
-    uct_rocm_base_vmm_registry_cleanup();
+    uct_rocm_base_vmm_cleanup();
 }

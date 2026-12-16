@@ -386,7 +386,7 @@ static UCS_F_ALWAYS_INLINE int
 uct_rocm_ipc_key_equal(const uct_rocm_ipc_key_t *key1,
                        const uct_rocm_ipc_key_t *key2)
 {
-    /* reg_id is stable per live VMM mapping (from the vmm registry), so
+    /* reg_id is stable per live VMM mapping (registry id or dmabuf inode), so
      * concurrent re-registrations of the same chunk compare equal and reuse
      * the cached mapping instead of unmapping one an in-flight copy may read. */
     if (key1->is_vmm || key2->is_vmm) {

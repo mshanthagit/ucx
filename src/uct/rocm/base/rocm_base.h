@@ -56,12 +56,14 @@ uct_rocm_base_is_gpu_hsa_mem_type(hsa_amd_pointer_type_t hsa_mem_type)
            uct_rocm_base_is_vmem_type(hsa_mem_type);
 }
 
-/* Install/tear down the VMM mapping registry and its ucm mem-type hook;
- * no-ops without VMM support. Stubs live in rocm_base_vmm.c. */
-void uct_rocm_base_vmm_registry_init(void);
-void uct_rocm_base_vmm_registry_cleanup(void);
+/* Probe ROCr and install the VMM mapping registry and its ucm mem-type hook,
+ * or tear them down; no-ops without VMM support. Stubs live in
+ * rocm_base_vmm.c. */
+void uct_rocm_base_vmm_init(void);
+void uct_rocm_base_vmm_cleanup(void);
 
-/* Resolve a VMM pointer to its exact map base/size and stable reg_id (may be NULL). */
+/* Resolve a VMM pointer to its exact map base/size and stable reg_id (0 if
+ * resolved without the registry; @a reg_id may be NULL). */
 ucs_status_t uct_rocm_base_vmm_lookup_base(const void *ptr, void **base,
                                            size_t *size, uint64_t *reg_id);
 
@@ -69,10 +71,8 @@ ucs_status_t uct_rocm_base_vmm_lookup_base(const void *ptr, void **base,
  * chunk such as hipMallocAsync). */
 int uct_rocm_base_vmm_is_pooled(const void *base, size_t size);
 
-/* True if [addr, addr+length) overlaps any registered VMM mapping. */
+/* True if [addr, addr+length) overlaps a VMM mapping. */
 int uct_rocm_base_vmm_range_overlaps(const void *addr, size_t length);
-
-int uct_rocm_base_vmm_registry_is_active(void);
 
 ucs_status_t uct_rocm_base_vmm_ensure_access(const void *ptr);
 

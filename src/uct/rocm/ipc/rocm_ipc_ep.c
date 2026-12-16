@@ -132,8 +132,9 @@ ucs_status_t uct_rocm_ipc_ep_zcopy(uct_ep_h tl_ep,
     } else {
         /* Grant remote_agent's copy engine access to the local buffer. */
         if (uct_rocm_base_is_vmem_type(local_mem_type) &&
-            uct_rocm_base_vmm_range_overlaps(local_addr, size)) {
-            /* VMM needs vmem_set_access; grant once per mapping on first use. */
+            (uct_rocm_base_vmm_lookup_base(local_addr, &tmp_base_ptr,
+                                           &tmp_base_size, NULL) == UCS_OK)) {
+            /* vmem_set_access needs the mapping base; grant on first use. */
             status = (uct_rocm_base_vmm_ensure_access(local_addr) == UCS_OK) ?
                      HSA_STATUS_SUCCESS : HSA_STATUS_ERROR;
         } else {
