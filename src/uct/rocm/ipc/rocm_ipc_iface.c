@@ -48,6 +48,14 @@ static ucs_config_field_t uct_rocm_ipc_iface_config_table[] = {
      ucs_offsetof(uct_rocm_ipc_iface_config_t, params.signal_invalidate),
      UCS_CONFIG_TYPE_BOOL},
 
+    {"VMM_REGISTRY", "auto",
+     "Track ROCm VMM mappings in a UCX registry instead of querying ROCr for\n"
+     "their base. auto - only if ROCr does not report the base; with off on\n"
+     "such ROCr, VMM buffers are staged instead of using IPC or dmabuf.\n"
+     "Read once per process from the environment; also applies to rocm_copy.",
+     ucs_offsetof(uct_rocm_ipc_iface_config_t, params.vmm_registry),
+     UCS_CONFIG_TYPE_ON_OFF_AUTO},
+
     {NULL}
 };
 
@@ -274,10 +282,15 @@ UCT_TL_DEFINE(&uct_rocm_ipc_component.super, rocm_ipc,
               uct_rocm_base_query_devices, uct_rocm_ipc_iface_t, "ROCM_IPC_",
               uct_rocm_ipc_iface_config_table, uct_rocm_ipc_iface_config_t);
 
-int uct_rocm_ipc_signal_invalidate_enabled(void)
+/* Options also needed outside an iface (rocm base init, ipc cache). */
+static const uct_rocm_ipc_iface_config_params_t *
+uct_rocm_ipc_global_params(void)
 {
     static ucs_init_once_t once = UCS_INIT_ONCE_INITIALIZER;
-    static int enabled         = 1;
+    static uct_rocm_ipc_iface_config_params_t params = {
+        .signal_invalidate = 1,
+        .vmm_registry      = UCS_CONFIG_AUTO
+    };
 
     UCS_INIT_ONCE(&once) {
         uct_rocm_ipc_iface_config_t config;
@@ -286,14 +299,24 @@ int uct_rocm_ipc_signal_invalidate_enabled(void)
         status = ucs_config_parser_fill_opts(&config, &uct_rocm_ipc_tl.config,
                                              UCS_DEFAULT_ENV_PREFIX, 0);
         if (status == UCS_OK) {
-            enabled = config.params.signal_invalidate;
+            params = config.params;
             ucs_config_parser_release_opts(&config,
                                            uct_rocm_ipc_iface_config_table);
         }
-        if (!enabled) {
+        if (!params.signal_invalidate) {
             ucs_diag("rocm ipc signal invalidation is disabled");
         }
     }
 
-    return enabled;
+    return &params;
+}
+
+int uct_rocm_ipc_signal_invalidate_enabled(void)
+{
+    return uct_rocm_ipc_global_params()->signal_invalidate;
+}
+
+ucs_on_off_auto_value_t uct_rocm_ipc_vmm_registry_mode(void)
+{
+    return uct_rocm_ipc_global_params()->vmm_registry;
 }

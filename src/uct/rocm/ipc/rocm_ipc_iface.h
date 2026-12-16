@@ -1,5 +1,5 @@
 /*
- * Copyright (C) Advanced Micro Devices, Inc. 2019-2023. ALL RIGHTS RESERVED.
+ * Copyright (C) Advanced Micro Devices, Inc. 2019-2026. ALL RIGHTS RESERVED.
  * See file LICENSE for terms.
  */
 
@@ -14,11 +14,12 @@
 #define UCT_ROCM_IPC_TL_NAME "rocm_ipc"
 
 typedef struct uct_rocm_ipc_iface_config_params {
-    size_t   min_zcopy;
-    double   latency;
-    int      enable_ipc_handle_cache;
-    unsigned sigpool_max_elems;
-    int      signal_invalidate;
+    size_t                  min_zcopy;
+    double                  latency;
+    int                     enable_ipc_handle_cache;
+    unsigned                sigpool_max_elems;
+    int                     signal_invalidate;
+    ucs_on_off_auto_value_t vmm_registry;
 } uct_rocm_ipc_iface_config_params_t;
 
 typedef struct uct_rocm_ipc_iface {
@@ -34,5 +35,7 @@ typedef struct uct_rocm_ipc_iface_config {
 } uct_rocm_ipc_iface_config_t;
 
 int uct_rocm_ipc_signal_invalidate_enabled(void);
+
+ucs_on_off_auto_value_t uct_rocm_ipc_vmm_registry_mode(void);
 
 #endif

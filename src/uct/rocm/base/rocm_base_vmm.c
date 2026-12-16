@@ -9,6 +9,7 @@
 
 #include "rocm_base.h"
 
+#include <uct/rocm/ipc/rocm_ipc_iface.h>
 #include <ucs/datastruct/pgtable.h>
 #include <ucs/datastruct/list.h>
 #include <ucs/type/spinlock.h>
@@ -286,8 +287,18 @@ static void uct_rocm_base_vmm_registry_init(void)
 
 void uct_rocm_base_vmm_init(void)
 {
+    ucs_on_off_auto_value_t mode = uct_rocm_ipc_vmm_registry_mode();
+
     uct_rocm_base_vmm_rocr_base = uct_rocm_base_vmm_probe_base();
-    uct_rocm_base_vmm_registry_init();
+    if ((mode == UCS_CONFIG_ON) ||
+        ((mode == UCS_CONFIG_AUTO) && !uct_rocm_base_vmm_rocr_base)) {
+        uct_rocm_base_vmm_registry_init();
+    } else if (!uct_rocm_base_vmm_rocr_base) {
+        ucs_diag("ROCr does not report VMM mapping bases, so with "
+                 "UCX_ROCM_IPC_VMM_REGISTRY=off VMM buffers are staged "
+                 "instead of using rocm_ipc or dmabuf");
+    }
+
     ucs_debug("rocm vmm registry is %s, ROCr %s vmm mapping bases",
               uct_rocm_base_vmm_registry.initialized ? "active" : "inactive",
               uct_rocm_base_vmm_rocr_base ? "reports" : "does not report");
